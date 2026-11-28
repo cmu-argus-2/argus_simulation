@@ -86,7 +86,7 @@ flowchart TB
 
 | Block | Where | On `main` today | Target role | Status |
 |---|---|---|---|---|
-| Globe view + visualization | `Unity/Cesium/`, `Unity/Visualization/` | Cesium tileset, GIBS layers, globe camera, CubeSat pose, orbit trail; fixed Sun light | Sun light and night side follow the state's environment; orbit trail from state history | main (environment lighting planned) |
+| Globe view + visualization | `Unity/Cesium/`, `Unity/Visualization/` | Cesium tileset, GIBS layers, globe camera, CubeSat pose, orbit trail; environment-driven Sun light | Sun light and night side follow the state's environment; orbit trail from state history | implemented (UNITY-3) |
 | Camera rig / renderer | `Unity/Cameras/` | `CubeSatCameraRig` renders 4 body cameras and a north-up nadir ground-truth camera every frame | Implements `IImageRenderer`: renders each `CameraModel` `RenderRequest` and returns an `ImageFrame` | main (renderer role planned) |
 | SimulationRunner | `Unity/Runtime/SimulationRunner.cs` | Follower: publishes the host's states as `StateStreamClient` delivers them, never stepping, re-timing or pausing them; `CesiumSpacecraftPoseDriver` interpolates between them for display | Same | main (UNITY-6) |
 | State source | `Unity/Runtime/StateStreamClient.cs` (`ISimulationStateSource`) | The scene's only source: the host's state stream (UNITY-5). Unity runs no simulation of its own, so the host's run file is the one configuration (G5) | Same | main |
@@ -110,10 +110,10 @@ tiles. It is not run data and sits outside D6.
 | # | Decision | Why | Consequence |
 |---|---|---|---|
 | D1 | The core is headless: `Argus.Simulation.Core` never references Unity. Unity is a client and a renderer. | Runs, SIL and HIL must work without the GUI. | The Core asmdef sets `noEngineReferences`, and `headless/` builds Core with plain `dotnet`. |
-| D2 | Basilisk is the real dynamics backend and owns simulation time in every Basilisk run. In real-time and HIL runs it also owns pacing (`clockSynch`). | One authoritative clock. Live runs are never driven from an offline Basilisk recording. | Argus follows Basilisk's timestamps, and `SimulationRunner` is a follower (UNITY-6): Unity never steps or paces a run. Replaying a recorded Argus run for review stays a separate planned mode ([system-architecture.md §5.3](system-architecture.md)). Lockstep SIL runs use Basilisk too, unpaced (DATA-10, #75; §4). Unity as a controller (UNITY-11) submits commands in owner-stepped runs; it never steps one (CORE-9). |
+| D2 | Basilisk is the real dynamics backend and owns simulation time in every Basilisk run. In real-time and HIL runs it also owns pacing (`clockSynch`). | One authoritative clock. Live runs are never driven from an offline Basilisk recording. | Argus follows Basilisk's timestamps, and `SimulationRunner` is a follower (UNITY-6): Unity never steps or paces a run. Replaying a recorded Argus run for review is a separate mode: `headless/Host --replay` plays a dataset over the state stream with its own wall clock and no Basilisk service (HOST-7, §4, [system-architecture.md §5.3](system-architecture.md)). Lockstep SIL runs use Basilisk too, unpaced (DATA-10, #75; §4). Unity as a controller (UNITY-11) submits commands in owner-stepped runs; it never steps one (CORE-9). |
 | D3 | SPICE runs inside Basilisk (`spiceInterface`). There is no separate SPICE service. | Basilisk and SPICE always run together, and a second SPICE source could drift from the one the dynamics used. | One pinned NAIF kernel set, loaded only by Basilisk. Tests use fixed environment tables instead of a second SPICE. One exception (HOST-8, #32): the offline checker `Argus.Basilisk/scripts/check_reference_runs.py` and its tests read the same pinned, SHA-checked set through spiceypy to verify Basilisk's output; the service, Core and the host never load a second SPICE. |
 | D4 | Environment data travels inside `SimulationState` as `EnvironmentState` (Sun vector, J2000 ↔ ITRF93 orientation, eclipse). There is no separate environment service. | It is per-step data produced together with the dynamics. | Lighting, camera models and the recorder read it through the state broadcast. |
-| D5 | Cameras are Core sensor models. Unity only renders, through `IImageRenderer`. | Core owns exposure timing, pose and calibration, so camera frames share the run's timestamps. | A run that needs Unity-rendered images needs Unity with a GPU (batch mode is fine, `-nographics` is not). Other runs use another image source or mark cameras `Unavailable`; they never return black images. The camera frame is OpenCV's (+x image right, +y image down, +z out of the lens; pixel (0, 0) is the centre of the top-left pixel), as in the Argus flight and GNC code, so the DATA-6 mounts are used unchanged (CORE-6); the renderer converts to its own axes. |
+| D5 | Cameras are Core sensor models. Unity only renders, through `IImageRenderer`. | Core owns exposure timing, pose and calibration, so camera frames share the run's timestamps. | Dashboard previews stay live on separate cameras; request rendering preserves their Cesium tile selection except for one-frame readiness probes (alternating with live-view frames by default) and applies capture lighting only during synchronous render. A run that needs Unity-rendered images needs Unity with a GPU (batch mode is fine, `-nographics` is not). Other runs use another image source or mark cameras `Unavailable`; they never return black images. The camera frame is OpenCV's (+x image right, +y image down, +z out of the lens; pixel (0, 0) is the centre of the top-left pixel), as in the Argus flight and GNC code, so the DATA-6 mounts are used unchanged (CORE-6); the renderer converts to its own axes. |
 | D6 | One export route for run data: the run recorder, fed by states, all `SensorManager` output, and the gateway's command and authority logs. | One dataset format with the same run ID, sequence and timestamps for truth and every sensor. | Decided in DATA-4 (#69) with the navigation owner: dataset v1 replaces the exporter output with no compatibility layer, and UNITY-9 (#63) retires `NavigationEpisodeExporter` once its one Python reader has moved to dataset v1. Until G2, the recorder runs in the process that owns the step loop, `headless/Host` in Basilisk runs and Unity in Unity-driven analytic runs (fed by the temporary sensor bridge); after G2 every run records in the headless core. Layout: `Core/Recording/README.md`. |
 | D7 | The gateway and the recorder are separate roles. The gateway never exposes truth. | The gateway is on the control loop's critical path; the recorder is a passive archive that must never block the loop. | The gateway forwards only controller-visible sensor frames (no ground-truth sensors), each through its kind's controller projection (`IDeviceKind.ControllerProjection`), and returns observations, not `SimulationState`. A kind with no projection, such as the nadir ground-truth camera, may not be controller-visible, and `SimulationConfiguration` rejects such a device configured as visible. A camera frame carries its true pose and Sun, so a controller gets a `CameraObservation`: what flight's own frame record holds (camera ID, frame sequence, exposure start and duration, raw RGB pixels), with no pose, Sun or intrinsics (CORE-23, #125). P0's body cameras stay non-visible (CORE-6, #42); a run file opts a camera in. The gateway's `Reset(seed, scenario)` returns observation 0 and `Step(command k)` returns observation k+1 (§4). A camera frame's arrival step, status and pixels are only as deterministic as its renderer; its capture time and capture state are fixed (G3, §4). The recorder receives everything, including the gateway's command log and authority log. Controllers reach the gateway only through `IControllerGateway` (CORE-9, #45): one holds actuator authority at a time, and its accepted calls are its heartbeat, timed on the host's wall clock (G1). |
 | D8 | Unity never sees Basilisk-specific types. | Keeps the backend replaceable. | All Basilisk data enters through `BasiliskEngine` as Argus contracts. |
@@ -276,6 +276,25 @@ ground-truth sensors) to the recorder. The state stream takes only the state and
    the CubeSat at the captured state while its tiles load, so the images match the exported
    state.
 
+### Replay of a recorded run (HOST-7)
+
+Decided on #31: the host replays the recording over `argus/stream/v1`, and Unity never reads
+datasets. `headless/Host --replay <run dir>` reads one dataset v1 run directory and feeds each
+recorded state and its step's non-camera frames to `StateStreamPublisher`, in place of the
+gateway's events, so a replayed pair is built by the same code as a live one and Unity follows
+it unchanged.
+
+- No Basilisk service, gateway, controller or recorder runs. The host's stopwatch paces the
+  replay at `--replay-speed` times the recorded simulation time (D2).
+- Each replay is a new `run_generation` with the recorded run ID, and every response carries
+  `source = RUN_SOURCE_REPLAY`. `StateStreamClient.IsReplay` carries it, and the dashboard
+  shows **REPLAYING RECORDED RUN** in place of **FOLLOWING HOST**.
+- Applied commands replay inside each state; `commands.jsonl` stays in the dataset, since the
+  stream has no command log. Camera frames and images are not served, as in a live run, and
+  nothing is re-rendered.
+- Two replays of one run publish identical pairs, equal to what the live run streamed apart from
+  the generation (`RunReplayTests`).
+
 ## 5. Contract changes needed
 
 | Contract | File | Change | For | Status |
@@ -290,7 +309,7 @@ ground-truth sensors) to the recorder. The state stream takes only the state and
 | `SensorDefinition` | `Core/Sensors/SensorDefinition.cs` | Mark ground-truth sensors as not controller-visible | D7 | done: `IsControllerVisible` (CORE-4); a kind with no controller projection may not be visible (CORE-18, CORE-23) |
 | `SimulationRunner.StateProduced` | `Unity/Runtime/SimulationRunner.cs` | Publishes the whole `SimulationState` | D2, D4 | done |
 | `ISpacecraftStateSource` | `Core/Abstractions/ISimulationStateSource.cs` | Replaced by `ISimulationStateSource`, which carries the whole state and raises `HistoryReset` for a new run; `IStepDrivenStateSource` was removed with Unity's analytic source (UNITY-6) | D2, G2 | done |
-| `RenderRequest` / `IImageRenderer` | `Core/Imaging/`, `Core/Abstractions/` | Add the Sun direction; add a Unity implementation | D5 | planned |
+| `RenderRequest` / `IImageRenderer` | `Core/Imaging/`, `Core/Abstractions/` | Sun-aware requests; UnityImageRenderer implements on-request GPU capture | D5 | implemented (host render transport: UNITY-10) |
 | `SimulationGateway` | `Core/Runtime/SimulationGateway.cs` | `Reset(seed, scenario)` (scenario = `SimulationConfiguration`) returns observation 0; `Step(command k)` returns observation k+1 (controller-visible frames, each through its kind's `ControllerProjection`, never `SimulationState`; §4); command log; authority and heartbeat | D7, G1 | observations, projections (CORE-23: a camera gives a `CameraObservation`), command log and per-device limits done (CORE-10, #46: each kind holds a command to its device's limits, and the gateway clamps or rejects per `limit_policy`); authority, heartbeat, failsafe and the physical-actuator inhibit done (CORE-9 #45, agreed and merged in #156; `IControllerGateway`, `AuthorityRecord`) |
 | Devices | `Core/Contracts/` (`DeviceConfiguration`, `IDeviceKind`, `DeviceKinds`) | Sensors and actuators as configured devices of a spacecraft profile; kinds registered by name; one typed value map for parameters, state, outputs and commands ([device-model.md](device-model.md)) | D11, G5 | sensors done (CORE-19, #111): `DeviceKinds` registers `imu`, `magnetometer`, `light_sensor` and `camera` in Core, and the service registers the Basilisk-modelled three; actuator kinds done (CON-2, #34): `ideal_body_torque`, `momentum_wheel`, `magnetic_torquer` and `thruster` in `Core/Actuators/` and `argus_basilisk/devices/`; the service builds `ideal_body_torque` and `magnetic_torquer` (BSK-8, #21) and refuses the other two (UNIMPLEMENTED); profile files HOST-9 (#113) |
 | Actuator commands | `Core/Contracts/DeviceCommandSet.cs` → `BasiliskEngine` | Per-device commands (device ID and the kind's values) in place of three fixed body-frame vectors; an omitted actuator is idle; an engine that applies them ([device-model.md](device-model.md) §6) | D11, G1 | per-device commands done (CORE-20, #112): the gateway rejects a command for a device the run does not configure as an actuator; actuator kinds done (CON-2, #34): `ideal_body_torque`, `momentum_wheel`, `magnetic_torquer`, `thruster`, and the gateway runs omitted actuators at their idle values; applying them done (BSK-8, #21) for `ideal_body_torque` (`extForceTorque`) and `magnetic_torquer` (`MtbEffector`) |
@@ -326,8 +345,8 @@ SPICE, eclipse, the P0 sensors with their seeded noise, ClockSynch pacing (BSK-7
 `ideal_body_torque` and `magnetic_torquer` effectors (BSK-8, #21) are built, and the Basilisk path
 is verified with the full P0 scenario, HOST-5 #29); camera rendering on request (UNITY-4, #57); the upcoming sensor models (GNSS, fine Sun sensor, star tracker, power,
 thermal, radio, radiation: placeholders only, Basilisk or Argus source still open);
-replay of recorded runs; the HIL adapters that connect a flight computer to the gateway
-(HIL-1 #66).
+camera frames and images in a replay (HOST-7 serves states and non-camera frames); the HIL adapters that connect a
+flight computer to the gateway (HIL-1 #66).
 
 The Foundation tileset uses the project-owned `ArgusFourOverlayTileset` material,
 derived from Cesium for Unity 1.25.1's default shader with one additional raster
@@ -339,7 +358,6 @@ for provenance and the offline GPU validation command.
 
 **Known issues:**
 
-- The scene's Sun light is fixed.
 - The dated GIBS day layer comes from a single date, and no date has daylight imagery at
   both poles.
 - Orbit and attitude nudges are gone until they can be engine commands sent to the host

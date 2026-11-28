@@ -33,8 +33,9 @@ The **Basilisk service and host run** job (BSK-11, #24) checks the two sides of 
 Basilisk link together. It installs the service from `Argus.Basilisk/uv.lock` (bsk
 included), generates its Protobuf code, and fetches and verifies the P0 kernel set
 (cached; `Argus.Basilisk/README.md` §8 "Kernels in CI"). It runs the service tests,
-where only the `argus-2026-09-25` tests may skip, then starts the service and runs the
-host against it for 60 s of the P0 run file. Last, it applies a torque through the gateway and
+where only the `argus-2026-09-25` tests may skip, then runs the host for 60 s of the P0 run
+file with `--start-basilisk`, so the host starts the service itself and must leave none
+running when it exits. Last, with a service started by the job, it applies a torque through the gateway and
 `BasiliskEngine` and checks the body rate over that step
 (`AGatewayOverTheServiceAppliesATorqueOverItsStep`, BSK-8 #21). Both sides build from `Argus.Contracts/proto`,
 so a contract change that one side does not follow fails the job: the host build, a
@@ -57,13 +58,44 @@ dotnet test headless/Tests/Argus.Simulation.Tests.EditMode.Headless.csproj
 dotnet test headless/Host.Tests/Argus.Simulation.Host.Tests.csproj
 ```
 
-The host needs a running Basilisk service (`Argus.Basilisk/README.md`). It reads a run
-configuration file, runs the gateway and its sensors over `BasiliskEngine`, and prints one
-line per simulated second:
+The host reads a run configuration file, runs the gateway and its sensors over
+`BasiliskEngine`, and prints one line per simulated second. With `--start-basilisk` it starts
+the Basilisk service itself, so nothing else needs starting:
 
 ```bash
-dotnet run --project headless/Host/Argus.Simulation.Host.csproj -- --duration-s 60 --real-time-factor 0 --basilisk-endpoint 127.0.0.1:50051 --run-config headless/Host/runs/p0-default.json
+dotnet run --project headless/Host/Argus.Simulation.Host.csproj -- --start-basilisk --duration-s 60 --real-time-factor 0 --run-config headless/Host/runs/p0-default.json
 ```
+
+`--start-basilisk` needs `Argus.Basilisk/.venv` (`uv sync --frozen --all-extras`, root README)
+and nothing else set up:
+- It finds `Argus.Basilisk` above the host binary or the current directory, or takes
+  `--basilisk-dir <dir>`.
+- It runs the service's own setup steps first: `scripts/generate_protos.py`, then
+  `scripts/fetch_kernels.py <kernelSetId>` for the run file's kernel set. That check only hashes
+  files already in `kernels/` and downloads the ones that are missing.
+- It serves on the Basilisk endpoint with `--stop-on-stdin-eof` and waits for its "listening"
+  line. The service's output appears with a `[basilisk]` prefix.
+- When the host exits, for any reason including being killed, the service's standard input
+  closes and it stops.
+- If a service is already listening on the endpoint, the host uses that one and starts none.
+
+Without `--start-basilisk`, start the service first (`Argus.Basilisk/README.md` §2).
+
+`--validate` checks a run file without running it: the run file and its spacecraft profile, read
+exactly as a run reads them, then the kernel set's coverage of the whole run, from `epochUtc` to
+`epochUtc + --duration-s`. Coverage comes from the set's manifest in `Argus.Basilisk/kernel_sets/`,
+the check the service would otherwise make with OUT_OF_RANGE once the run had started. It prints
+the result and exits 0 when valid or 2 when not, and it starts and connects to nothing. Unity's
+Host Launcher Inspector runs it for its **Validate** button.
+
+```bash
+dotnet run --project headless/Host/Argus.Simulation.Host.csproj -- --validate --run-config headless/Host/runs/p0-default.json --duration-s 3600
+```
+
+`--stop-on-stdin-eof` stops the run, as Ctrl+C does, when the host's standard input closes. It is
+for a launcher such as Unity's `HostLauncher` (root README, Run the Unity visualization), so the
+host never outlives whatever started it. Don't pass it from a shell that gives the host no
+standard input, or the run stops at once.
 
 The endpoint comes from `--basilisk-endpoint`, then `ARGUS_BASILISK_ENDPOINT`, then
 `127.0.0.1:50051`. `--run-config` defaults to the `runs/p0-default.json` copied next to the
@@ -120,6 +152,41 @@ including ground-truth sensors, every command the gateway logged, applied, clamp
 failsafe or rejected (`commands.jsonl`), and every authority change (`authority.jsonl`), from the
 gateway's events. It writes on its own thread, so a slow disk
 never delays a step, and `manifest.json` counts anything it had to drop.
+
+### Replay a recorded run (HOST-7)
+
+`--replay <run dir>` plays one run directory that `--record` wrote (`<run_id>_<segment>`, the
+folder holding `manifest.json`) back over the same state stream, so Unity follows a replay
+exactly as it follows a live run. No Basilisk service is needed:
+
+```bash
+dotnet run --project headless/Host/Argus.Simulation.Host.csproj -- --replay runs-out/host-0123abcd_0 --replay-speed 4
+```
+
+- **What it serves:** every state in `states.jsonl`, with its environment and the command that
+  produced it, and each step's non-camera frames from `sensors.jsonl`, through the same
+  `StateStreamPublisher` as a live run. The backend sensors' frames also rebuild each state's
+  `backend_samples`. A replay is identical to what the live run streamed, and the same every
+  time; only `run_generation` differs (`RunReplayTests`). Every response carries
+  `source: RUN_SOURCE_REPLAY`, which a live run sends as `RUN_SOURCE_LIVE`, and Unity's dashboard
+  shows **REPLAYING RECORDED RUN** while it follows a replay.
+- **What it does not serve:** camera frames and images (the live stream carries none either;
+  nothing is re-rendered) and `commands.jsonl` (the stream has no command log). No gateway,
+  controller or recorder runs.
+- **Pacing:** state k is published at (t_k − t_0) / `--replay-speed` of wall-clock time after
+  state 0, by the host's own clock, never a Basilisk one (D2). The speed must be above 0 and
+  defaults to 1. The stream still decimates to `--stream-rate-hz`. After the last state the host
+  stops the stream and exits 0.
+- **Checks:** it rejects a `schema_version` other than `argus-dataset/1`, a device kind that is
+  not registered, devices that do not make a valid `SimulationConfiguration` (for example a
+  sample period that is not a whole number of steps), a frame of a sensor the manifest does not
+  list, and a line that breaks the dataset README's reader checks, naming the file and
+  line (exit 2 for a bad manifest, 1 for a bad line during the replay). A recording with
+  `complete: false` replays up to its last full line, with a warning. Files it does not read,
+  such as `commands.jsonl` or `authority.jsonl`, are ignored.
+- **Options:** a replay takes `--stream-endpoint` and `--stream-rate-hz`, and rejects the
+  live-run options `--duration-s`, `--real-time-factor`, `--basilisk-endpoint`, `--run-config`
+  and `--record`.
 
 ## Run configuration files
 

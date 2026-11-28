@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -38,10 +39,17 @@ namespace Argus.Simulation.Host
             "Usage: Argus.Simulation.Host [--duration-s <seconds>] [--real-time-factor <factor>] " +
             "[--basilisk-endpoint <host:port>] [--run-config <path>] [--record <dir>] " +
             "[--stream-endpoint <host:port>] [--stream-rate-hz <hz>] [--gateway-endpoint <host:port>] " +
-            "[--step-driver host|controller] [--command-window-ms <ms>]\n" +
+            "[--step-driver host|controller] [--command-window-ms <ms>] [--start-basilisk [--basilisk-dir <dir>]] " +
+            "[--stop-on-stdin-eof] [--validate]\n" +
+            "       Argus.Simulation.Host --replay <run dir> [--replay-speed <factor>] " +
+            "[--stream-endpoint <host:port>] [--stream-rate-hz <hz>] [--stop-on-stdin-eof]\n" +
             "  --duration-s         Simulated seconds to run (default 60).\n" +
             "  --real-time-factor   0 runs unpaced (default); above 0 Basilisk paces each step.\n" +
             "  --basilisk-endpoint  Basilisk service (default $" + EndpointVariable + ", then " + DefaultEndpoint + ").\n" +
+            "  --start-basilisk     Start the Basilisk service on that endpoint for this run and stop it when the host exits,\n" +
+            "                       unless one is already listening there. Needs Argus.Basilisk/.venv (uv sync).\n" +
+            "  --basilisk-dir       The Argus.Basilisk directory --start-basilisk runs (default: found above the host or the\n" +
+            "                       current directory).\n" +
             "  --run-config         Run configuration file (default runs/p0-default.json).\n" +
             "  --record             Write dataset v1 under this directory, one <run_id>_<segment> folder per run (default: no recording).\n" +
             "  --stream-endpoint    Loopback address the state stream to Unity listens on (default $" + StreamEndpointVariable + ", then " + DefaultStreamEndpoint + ").\n" +
@@ -50,7 +58,23 @@ namespace Argus.Simulation.Host
             "  --step-driver        host (default): the host steps, and the authority holder submits each step's command;\n" +
             "                       controller: lockstep, the authority holder steps the run.\n" +
             "  --command-window-ms  When the host steps and a controller holds authority, how long each step waits for its\n" +
-            "                       command, in wall-clock ms (default 50; a paced run waits at most half a step).";
+            "                       command, in wall-clock ms (default 50; a paced run waits at most half a step).\n" +
+            "  --replay             Replay one recorded run directory (<run_id>_<segment>, as --record writes it) over the state stream,\n" +
+            "                       with no Basilisk service, gateway or controller; takes none of the live-run options above.\n" +
+            "  --replay-speed       Replay pace as a multiple of recorded simulation time, above 0 (default 1).\n" +
+            "  --stop-on-stdin-eof  Stop the run, as Ctrl+C does, when standard input closes: for a launcher such as\n" +
+            "                       Unity's HostLauncher, so the host never outlives it.\n" +
+            "  --validate           Check the run file, its spacecraft profile and the kernel set's coverage of the run\n" +
+            "                       (epochUtc to epochUtc + --duration-s), print the result and exit: 0 valid, 2 not.\n" +
+            "                       Starts and connects to nothing.";
+
+        // The options that take no value.
+        private static readonly string[] Flags = { "--start-basilisk", "--stop-on-stdin-eof", "--validate" };
+
+        // The options that configure a live run, which a replay rejects.
+        private static readonly string[] LiveRunOptions =
+            { "--duration-s", "--real-time-factor", "--basilisk-endpoint", "--run-config", "--record", "--start-basilisk", "--basilisk-dir", "--validate",
+              "--gateway-endpoint", "--step-driver", "--command-window-ms" };
 
         private HostOptions(
             double durationSeconds,
@@ -63,7 +87,13 @@ namespace Argus.Simulation.Host
             TimeSpan streamPeriod,
             IPEndPoint gatewayEndpoint,
             StepDriver stepDriver,
-            TimeSpan commandWindow)
+            TimeSpan commandWindow,
+            string replayDirectory,
+            double replaySpeed,
+            bool startBasilisk,
+            string basiliskDirectory,
+            bool stopOnStandardInputEnd,
+            bool validateOnly)
         {
             DurationSeconds = durationSeconds;
             RealTimeFactor = realTimeFactor;
@@ -76,6 +106,12 @@ namespace Argus.Simulation.Host
             GatewayEndpoint = gatewayEndpoint;
             StepDriver = stepDriver;
             CommandWindow = commandWindow;
+            ReplayDirectory = replayDirectory;
+            ReplaySpeed = replaySpeed;
+            StartBasilisk = startBasilisk;
+            BasiliskDirectory = basiliskDirectory;
+            StopOnStandardInputEnd = stopOnStandardInputEnd;
+            ValidateOnly = validateOnly;
         }
 
         public double DurationSeconds { get; }
@@ -105,6 +141,24 @@ namespace Argus.Simulation.Host
         // How long an owner-stepped step waits for the holder's command, before a paced run's cap.
         public TimeSpan CommandWindow { get; }
 
+        // Null for a live run; otherwise the recorded run directory the host replays (HOST-7).
+        public string ReplayDirectory { get; }
+
+        // Finite and above 0: wall-clock seconds per recorded simulation second is 1 / ReplaySpeed.
+        public double ReplaySpeed { get; }
+
+        // True when the host starts the Basilisk service itself (BasiliskServiceProcess).
+        public bool StartBasilisk { get; }
+
+        // Null to search for Argus.Basilisk above the host and the current directory.
+        public string BasiliskDirectory { get; }
+
+        // True when the run stops once standard input reaches end of file.
+        public bool StopOnStandardInputEnd { get; }
+
+        // True when the host only checks the run file and exits (--validate).
+        public bool ValidateOnly { get; }
+
         // Each endpoint and the stream rate come from the flag, then the environment, then the
         // default.
         public static bool TryParse(string[] args, out HostOptions options, out string error)
@@ -120,10 +174,20 @@ namespace Argus.Simulation.Host
             string gatewayEndpoint = null;
             StepDriver stepDriver = StepDriver.Host;
             double commandWindowMilliseconds = DefaultCommandWindowMilliseconds;
+            string replayDirectory = null;
+            double replaySpeed = 1.0;
+            string basiliskDirectory = null;
+            HashSet<string> given = new HashSet<string>(StringComparer.Ordinal);
 
             for (int i = 0; i < args.Length; i++)
             {
                 string name = args[i];
+                given.Add(name);
+                if (Array.IndexOf(Flags, name) >= 0)
+                {
+                    continue;
+                }
+
                 if (i + 1 >= args.Length)
                 {
                     error = $"Missing value for {name}.";
@@ -205,10 +269,58 @@ namespace Argus.Simulation.Host
                         }
 
                         break;
+                    case "--replay":
+                        if (string.IsNullOrWhiteSpace(value))
+                        {
+                            error = "--replay must be a directory path.";
+                            return false;
+                        }
+
+                        replayDirectory = value;
+                        break;
+                    case "--basilisk-dir":
+                        if (string.IsNullOrWhiteSpace(value))
+                        {
+                            error = "--basilisk-dir must be a directory path.";
+                            return false;
+                        }
+
+                        basiliskDirectory = value;
+                        break;
+                    case "--replay-speed":
+                        if (!TryParseDouble(value, out replaySpeed) || replaySpeed <= 0.0)
+                        {
+                            error = "--replay-speed must be a number above 0.";
+                            return false;
+                        }
+
+                        break;
                     default:
                         error = $"Unknown option {name}.";
                         return false;
                 }
+            }
+
+            if (replayDirectory != null)
+            {
+                foreach (string option in LiveRunOptions)
+                {
+                    if (given.Contains(option))
+                    {
+                        error = $"{option} configures a live run; a replay (--replay) takes none.";
+                        return false;
+                    }
+                }
+            }
+            else if (given.Contains("--replay-speed"))
+            {
+                error = "--replay-speed needs --replay.";
+                return false;
+            }
+            else if (given.Contains("--basilisk-dir") && !given.Contains("--start-basilisk"))
+            {
+                error = "--basilisk-dir needs --start-basilisk.";
+                return false;
             }
 
             endpoint = FirstSet(endpoint, EndpointVariable, DefaultEndpoint);
@@ -253,7 +365,13 @@ namespace Argus.Simulation.Host
                 streamPeriod,
                 gateway,
                 stepDriver,
-                TimeSpan.FromMilliseconds(commandWindowMilliseconds));
+                TimeSpan.FromMilliseconds(commandWindowMilliseconds),
+                replayDirectory,
+                replaySpeed,
+                given.Contains("--start-basilisk"),
+                basiliskDirectory,
+                given.Contains("--stop-on-stdin-eof"),
+                given.Contains("--validate"));
             error = null;
             return true;
         }

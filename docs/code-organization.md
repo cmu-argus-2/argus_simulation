@@ -65,7 +65,7 @@ Argus.Imagery/                    # Optional offline NASA GIBS imagery pack (dow
 | Device model (D11) | `DeviceConfiguration`, `DeviceValue`, `DeviceValues`, `IDeviceKind`, `ControllerProjection` (what a controller sees of a kind's frames, D7), `IBackendSensorKind`, `ICameraKind`, `DeviceKey`, `DeviceRole`, `DeviceKinds` (the registry), `DeviceSource` (a device's `basilisk` or `argus` label, from its kind); kinds `ImuKind`, `MagnetometerKind`, `LightSensorKind`, and `CameraKind` and `NadirGroundTruthCameraKind` (on `CameraProfileKind`), on the `DeviceKind<TProfile>` and `BackendSensorKind<TProfile, TMeasurement>` bases; actuators `IActuatorKind`, `ActuatorLimitPolicy`, `ActuatorGeometry`, and `IdealBodyTorqueKind`, `MomentumWheelKind`, `MagneticTorquerKind` and `ThrusterKind` with their profiles, on `ActuatorKind<TProfile>` (in `Core/Actuators`) |
 | Development dynamics | `AnalyticSimulationEngine`, `CircularOrbitModel`, `OrbitLookahead` |
 | Headless orchestration | `SimulationGateway`, `StepDriver` |
-| Headless host (`headless/Host`) | `BasiliskEngine`, `BasiliskProtoMapper`, `HostOptions`, `RunConfigurationFile`, `RunConfigurationException`, `Program`; the state stream to Unity `StateStreamServer`, `StateStreamPublisher`, `StateStreamMapper` |
+| Headless host (`headless/Host`) | `BasiliskEngine`, `BasiliskProtoMapper`, `HostOptions`, `RunConfigurationFile`, `RunConfigurationException`, `Program`; the state stream to Unity `StateStreamServer`, `StateStreamPublisher`, `StateStreamMapper`; replay of a recorded run `RecordedRun`, `RunReplay` (`Replay/`, HOST-7) |
 | Basilisk mapping (internal) | `BasiliskTime`, `BasiliskSpacecraftState`, `BasiliskPlanetState`, `BasiliskSensorSample`, `BasiliskStepState`, `BasiliskStateMapper` |
 | Sensor contracts and runtime | `ISensor`, `SensorModel<TPayload>`, `SensorSlot`, `SensorManager`, `SensorFrame<TPayload>` |
 | Implemented sensor models | `IdealBodyRateSensorModel`; camera base `CameraModel` and the Argus-computed `BodyCameraModel` (the Arducam IMX708 is its P0 parameter set) and `NadirGroundTruthCameraModel`; Basilisk-sourced `BackendSensorModel<TMeasurement>`, `ImuSensor`, `MagnetometerSensor`, `LightSensor`, `SensorFactory`, `SensorMeasurementSet` |
@@ -121,8 +121,7 @@ Core/Sensors/
 ├── GnssSensor.cs, SunSensor.cs, StarTrackerSensor.cs     # Upcoming sensors (TODO(sensors))
 ├── PowerTelemetrySensor.cs, ThermalSensor.cs
 └── RadioLinkSensor.cs, RadiationSensor.cs
-Unity/Cameras/UnityImageRenderer.cs                      # TODO(D5)
-Unity/Visualization/SunLightDriver.cs                    # TODO(D4)
+Unity/Cameras/UnityImageRenderer.cs                      # On-request Core IImageRenderer; Cesium wait/render/readback
 Argus.Contracts/proto/argus/render/v1/                   # TODO(D5, G3)
 Argus.Hardware/README.md                                 # TODO(D7, G1)
 ```

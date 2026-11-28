@@ -9,7 +9,11 @@ namespace Argus.Simulation.Host
     // dataset v1 with Core RunRecorder when --record is given (D6), streaming decimated states and
     // sensor frames to Unity through Streaming/StateStreamServer (CON-1), and serving the gateway's
     // controller interface (IControllerGateway, CORE-9) to HIL adapters and external controllers
-    // through Gateway/GatewayServer (CON-3, HOST-6).
+    // through Gateway/GatewayServer (CON-3, HOST-6). With --replay it plays a recorded run over the
+    // same stream instead, with no Basilisk service or gateway (HOST-7). With --start-basilisk it
+    // starts the Basilisk service itself and stops it on exit (Basilisk/BasiliskServiceProcess), and
+    // with --stop-on-stdin-eof it stops when a launcher such as Unity's HostLauncher closes its
+    // standard input.
     public static class Program
     {
         // How long a lockstep run waits for a controller to claim authority after the last one lost it
@@ -24,6 +28,11 @@ namespace Argus.Simulation.Host
                 Console.Error.WriteLine(error);
                 Console.Error.WriteLine(HostOptions.Usage);
                 return 2;
+            }
+
+            if (options.ReplayDirectory != null)
+            {
+                return Replay(options);
             }
 
             // A bad run file or spacecraft profile is bad input, rejected before the host connects
@@ -48,6 +57,11 @@ namespace Argus.Simulation.Host
                 return 2;
             }
 
+            if (options.ValidateOnly)
+            {
+                return Validate(options, run);
+            }
+
             // A recording that cannot work is also bad input, rejected before connecting: an ID the
             // recorder cannot turn into a directory name, or a root it cannot write.
             using RunRecorder recorder = options.RecordDirectory == null ? null : OpenRecorder(options, run);
@@ -56,15 +70,13 @@ namespace Argus.Simulation.Host
                 return 2;
             }
 
-            using CancellationTokenSource cancellation = new CancellationTokenSource();
-            Console.CancelKeyPress += (sender, eventArgs) =>
-            {
-                eventArgs.Cancel = true;
-                cancellation.Cancel();
-            };
-
+            using CancellationTokenSource cancellation = StopRequests(options);
             try
             {
+                using BasiliskServiceProcess service = options.StartBasilisk
+                    ? BasiliskServiceProcess.Start(
+                        options.BasiliskDirectory, options.BasiliskAddress, run.Configuration.KernelSetId, cancellation.Token)
+                    : null;
                 Run(options, run, recorder, cancellation.Token);
                 return 0;
             }
@@ -80,6 +92,151 @@ namespace Argus.Simulation.Host
                 Console.Error.WriteLine(exception.Message);
                 return 1;
             }
+        }
+
+        // Plays one recorded run over the state stream, then stops the stream and exits as a live run
+        // does at its duration.
+        private static int Replay(HostOptions options)
+        {
+            // A directory that is not a dataset v1 run is bad input, rejected before the stream binds.
+            RecordedRun run;
+            try
+            {
+                run = RecordedRun.Open(options.ReplayDirectory);
+            }
+            catch (Exception exception) when (exception is InvalidDataException || exception is IOException || exception is UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"--replay: {exception.Message}");
+                return 2;
+            }
+
+            using CancellationTokenSource cancellation = StopRequests(options);
+            try
+            {
+                StateStreamServer stream = StateStreamServer.StartAsync(options.StreamEndpoint, options.StreamPeriod)
+                    .GetAwaiter().GetResult();
+                bool ranToEnd = false;
+                try
+                {
+                    Console.WriteLine(
+                        $"Replaying run {run.RunId} from {Path.GetFullPath(run.Directory)} at {options.ReplaySpeed:R}x, " +
+                        $"{run.Configuration.Devices.Count} devices, state stream on {stream.Endpoint} at {options.StreamRateHz:R} Hz " +
+                        $"(every {options.StreamPeriod.TotalMilliseconds:R} ms)");
+                    if (!run.Complete)
+                    {
+                        Console.Error.WriteLine("The recording is incomplete (manifest complete: false); replaying it up to its last full line.");
+                    }
+
+                    double nextReport = double.NegativeInfinity;
+                    long states = RunReplay.Play(run, stream.Publisher, options.ReplaySpeed, cancellation.Token, state =>
+                    {
+                        // About once per recorded second, as a live run reports.
+                        SpacecraftState spacecraft = state.Spacecraft;
+                        if (spacecraft.SimulationTimeSeconds >= nextReport)
+                        {
+                            nextReport = spacecraft.SimulationTimeSeconds + 1.0;
+                            Console.WriteLine(
+                                $"t={spacecraft.SimulationTimeSeconds,8:F1} s  seq={spacecraft.Sequence,6}  " +
+                                $"|r|={spacecraft.PositionEcefMeters.Magnitude / 1000.0,9:F3} km  replay");
+                        }
+                    });
+                    ranToEnd = true;
+                    Console.WriteLine($"Replayed {states} states of run {run.RunId}");
+                }
+                finally
+                {
+                    try
+                    {
+                        stream.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    }
+                    catch (Exception exception) when (!ranToEnd)
+                    {
+                        Console.Error.WriteLine($"Stopping the state stream also failed: {exception.Message}");
+                    }
+                }
+
+                return 0;
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                Console.Error.WriteLine(_stopReason);
+                return 0;
+            }
+            catch (Exception exception)
+            {
+                Console.Error.WriteLine(exception.Message);
+                return 1;
+            }
+        }
+
+        // --validate: the run file and profile have already parsed; what is left is whether the kernel
+        // set covers the run, which the service would otherwise refuse with OUT_OF_RANGE (or
+        // NOT_FOUND) once started. Exits 0 when valid and 2 when not, as a bad run file does.
+        private static int Validate(HostOptions options, RunConfigurationFile.LoadedRun run)
+        {
+            SimulationConfiguration configuration = run.Configuration;
+            string problem = KernelSetCoverage.Problem(
+                options.BasiliskDirectory ?? BasiliskServiceProcess.FindDirectory(),
+                configuration.KernelSetId,
+                configuration.EpochUtc,
+                options.DurationSeconds);
+            if (problem != null)
+            {
+                Console.Error.WriteLine($"Run configuration {options.RunConfigurationPath}: {problem}");
+                return 2;
+            }
+
+            string profile = run.ProfileFile == null ? "an inline spacecraft profile" : $"spacecraft profile {run.ProfileFile}";
+            Console.WriteLine(
+                $"Run configuration {options.RunConfigurationPath} is valid: {profile} ({run.ProfileId}), " +
+                $"{configuration.Devices.Count} devices, epoch {configuration.EpochUtc.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ}, " +
+                $"{options.DurationSeconds:R} s inside kernel set {configuration.KernelSetId}'s coverage.");
+            return 0;
+        }
+
+        // Why the run was cancelled, for the log and the recorded manifest.
+        private static volatile string _stopReason = "Cancelled (Ctrl+C)";
+
+        // Cancelled by Ctrl+C, or with --stop-on-stdin-eof once standard input reaches end of file:
+        // the launcher closed it or exited.
+        private static CancellationTokenSource StopRequests(HostOptions options)
+        {
+            CancellationTokenSource cancellation = new CancellationTokenSource();
+            Console.CancelKeyPress += (sender, eventArgs) =>
+            {
+                eventArgs.Cancel = true;
+                _stopReason = "Cancelled (Ctrl+C)";
+                cancellation.Cancel();
+            };
+
+            if (options.StopOnStandardInputEnd)
+            {
+                Thread watch = new Thread(() =>
+                {
+                    using Stream input = Console.OpenStandardInput();
+                    byte[] buffer = new byte[4096];
+                    while (input.Read(buffer, 0, buffer.Length) > 0)
+                    {
+                    }
+
+                    _stopReason = "Cancelled (standard input closed)";
+                    try
+                    {
+                        cancellation.Cancel();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // The run has already ended.
+                    }
+                })
+                {
+                    IsBackground = true,
+                    Name = "stdin-eof"
+                };
+                watch.Start();
+            }
+
+            return cancellation;
         }
 
         // Why a run that lifts the physical-actuator inhibit can't run at this pace, or null (CORE-9).
@@ -426,7 +583,7 @@ namespace Argus.Simulation.Host
             {
                 // The manifest says the run was stopped, not that it reached its duration. A Ctrl+C
                 // during a Step RPC has already ended it, with the cancelled step as the reason.
-                gateway.Stop("Cancelled (Ctrl+C)");
+                gateway.Stop(_stopReason);
                 throw;
             }
 

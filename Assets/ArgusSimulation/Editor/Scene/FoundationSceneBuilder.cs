@@ -98,6 +98,8 @@ namespace Argus.Simulation.Editor
             SimulationRunner runner = simulation.AddComponent<SimulationRunner>();
             runner.Configure(stateSource);
             simulation.AddComponent<NavigationEpisodeExporter>();
+            // Starts headless/Host and the Basilisk service on Play and stops them after (Editor only).
+            simulation.AddComponent<HostLauncher>();
 
             GameObject spacecraft = new GameObject("CubeSat Truth Pose");
             spacecraft.transform.SetParent(geospatialRoot.transform, false);
@@ -137,13 +139,17 @@ namespace Argus.Simulation.Editor
             mainCamera.clearFlags = CameraClearFlags.SolidColor;
             mainCamera.backgroundColor = Color.black;
 
-            // TODO(D4): fixed Sun; SunLightDriver should point it along the EnvironmentState Sun.
             GameObject sunlight = new GameObject("Sunlight");
             Light light = sunlight.AddComponent<Light>();
             light.type = LightType.Directional;
             light.intensity = 1.0f;
             sunlight.transform.rotation = Quaternion.Euler(30f, -35f, 0f);
             rasterController.ConfigureSunlight(light);
+            sunlight.AddComponent<SunLightDriver>().Configure(
+                runner, geospatialRoot.GetComponent<CesiumGeoreference>(), light, rasterController);
+            CubeSatCameraRig cameraRig = spacecraft.AddComponent<CubeSatCameraRig>();
+            UnityImageRenderer imageRenderer = simulation.AddComponent<UnityImageRenderer>();
+            imageRenderer.Configure(cameraRig, geospatialRoot.GetComponent<CesiumGeoreference>(), light, rasterController);
 
             EnsureDirectory(SceneDirectory);
             EditorSceneManager.SaveScene(scene, ScenePath);
