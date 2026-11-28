@@ -318,10 +318,13 @@ namespace Argus.Simulation.Host
 
         // A lockstep run (StepDriver.Controller): the controller holding authority steps it and may
         // reset it, through calls this loop runs between its checks. It ends when the current run
-        // reaches the duration (a controller's Reset starts the count again), fails, is stopped, or
-        // stays without an authority holder for LockstepClaimTimeout after losing one; a run that
-        // ended has no holder to reset it, so the host exits then, as an owner-stepped run does.
-        private static void RunLockstep(
+        // reaches the duration (a controller's Reset starts the count again), fails, is stopped, a
+        // controller's Reset fails, or the run stays without an authority holder for
+        // LockstepClaimTimeout after losing one; a run that ended has no holder to reset it, so the
+        // host exits then, as an owner-stepped run does. Calls stop running the moment one of those
+        // holds, so a holder's steps never run past the duration; calls still queued are refused
+        // when the host stops.
+        internal static void RunLockstep(
             SimulationGateway gateway,
             GatewayHub hub,
             RunRecorder recorder,
@@ -331,12 +334,31 @@ namespace Argus.Simulation.Host
         {
             bool hadHolder = false;
             TimeSpan? lostAt = null;
+            // Checked before every controller call as well as here.
+            bool RunIsOver() =>
+                hub.ResetFailure != null ||
+                terminal() != null ||
+                !gateway.IsRunning ||
+                recorder?.Failure != null ||
+                gateway.NextSequence >= lastSequence;
+
             while (true)
             {
+                // A failed Reset leaves no run to claim or reset: end with its cause, not a claim timeout.
+                if (hub.ResetFailure != null)
+                {
+                    throw new InvalidOperationException($"A controller's reset failed: {hub.ResetFailure.Message}", hub.ResetFailure);
+                }
+
                 Observation ended = terminal();
                 if (ended != null)
                 {
                     throw new InvalidOperationException(ended.TerminationReason, gateway.Failure);
+                }
+
+                if (!gateway.IsRunning)
+                {
+                    throw new InvalidOperationException("The run stopped without a terminal observation, so no controller can resume it.");
                 }
 
                 if (recorder?.Failure != null)
@@ -372,7 +394,7 @@ namespace Argus.Simulation.Host
                 }
 
                 cancellation.ThrowIfCancellationRequested();
-                hub.Dispatcher.Pump(LockstepPollInterval, () => false);
+                hub.Dispatcher.Pump(LockstepPollInterval, () => false, RunIsOver);
             }
         }
 

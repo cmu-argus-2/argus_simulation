@@ -114,19 +114,21 @@ namespace Argus.Simulation.Host
         }
 
         // Runs every call already posted, then waits up to maxWait for more until done() holds.
-        // Only the gateway's thread calls it.
-        public void Pump(TimeSpan maxWait, Func<bool> done)
+        // halt(), when given, is checked before each call: once it holds, Pump runs no more calls and
+        // returns, leaving the rest queued. A lockstep loop uses it so a holder's steps never run past
+        // the run's end (Program.RunLockstep). Only the gateway's thread calls it.
+        public void Pump(TimeSpan maxWait, Func<bool> done, Func<bool> halt = null)
         {
             TimeSpan deadline = _clock.Elapsed + maxWait;
             while (true)
             {
-                while (_calls.TryTake(out Call queued))
+                while (!(halt?.Invoke() ?? false) && _calls.TryTake(out Call queued))
                 {
                     Run(queued);
                 }
 
                 TimeSpan remaining = deadline - _clock.Elapsed;
-                if (done() || remaining <= TimeSpan.Zero)
+                if ((halt?.Invoke() ?? false) || done() || remaining <= TimeSpan.Zero)
                 {
                     return;
                 }
@@ -269,6 +271,10 @@ namespace Argus.Simulation.Host
         // held to its wall-clock time by the service.
         public long SubmittedSequence { get; private set; } = -1;
 
+        // Why a controller's Reset failed, or null. A failed Reset leaves no run for anyone to claim
+        // or reset, so a lockstep loop ends the run with this cause at once (Program.RunLockstep).
+        public Exception ResetFailure { get; private set; }
+
         // Sends the gateway's observations and run ends to every session. Call once, before the
         // first Reset.
         public void Attach(SimulationGateway gateway)
@@ -278,6 +284,7 @@ namespace Argus.Simulation.Host
             {
                 _runId = run.RunId;
                 SubmittedSequence = -1;
+                ResetFailure = null;
             };
             gateway.ObservationPublished += observation =>
             {
@@ -334,10 +341,24 @@ namespace Argus.Simulation.Host
             _gateway.Revoke(session.ControllerId, reason);
         }
 
-        // Runs one call and answers it after anything it published (CON-3 session rules).
+        // Runs one call and answers it after anything it published (CON-3 session rules). A call that
+        // fails unexpectedly, for example through a throwing gateway subscriber or an engine cancelled
+        // during a lockstep step, is refused rather than ending the session: the controller gets its
+        // answer, and the session isn't closed (which would revoke its authority) by the failure.
         public void Handle(GatewaySession session, PbGateway.ConnectRequest request)
         {
-            string refusal = Run(session.ControllerId, request);
+            string refusal;
+            try
+            {
+                refusal = Run(session.ControllerId, request);
+            }
+            catch (Exception exception)
+            {
+                // The cause can be backend failure text, which stays in the host's log (D7).
+                Console.Error.WriteLine($"A controller's {request.CallCase} call failed: {exception.Message}");
+                refusal = "The call failed; the cause is in the host's log.";
+            }
+
             session.Send(new PbGateway.ConnectResponse
             {
                 Result = new PbGateway.CallResult
@@ -434,6 +455,7 @@ namespace Argus.Simulation.Host
             {
                 // The cause can be backend failure text, which stays in the host's log (D7).
                 Console.Error.WriteLine($"A controller's reset failed: {exception.Message}");
+                ResetFailure = exception;
                 return "The reset failed; the cause is in the host's log.";
             }
         }
@@ -512,6 +534,9 @@ namespace Argus.Simulation.Host
 
     internal sealed class ControllerGatewayService : PbGateway.ControllerGatewayService.ControllerGatewayServiceBase
     {
+        // How long an abandoned session's cancelled write gets to finish before the call ends.
+        private static readonly TimeSpan WriteCancelTimeout = TimeSpan.FromSeconds(1);
+
         private readonly GatewayHub _hub;
 
         public ControllerGatewayService(GatewayHub hub)
@@ -602,8 +627,24 @@ namespace Argus.Simulation.Host
             }
             catch (TimeoutException)
             {
-                // A client that stopped reading gets no more; ending the call drops the rest.
+                // A client that stopped reading gets no more; ending the call drops the rest. The write
+                // in flight is cancelled and awaited, so it never faults after the call has ended.
                 abandoned.Cancel();
+                try
+                {
+                    await writing.WaitAsync(WriteCancelTimeout).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // Cancelled, the connection failed, or the write outlived WriteCancelTimeout.
+                }
+
+                // A write that outlived the wait still ends some time; its exception is observed then.
+                _ = writing.ContinueWith(
+                    ended => _ = ended.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
             }
             catch (Exception) when (abandoned.IsCancellationRequested)
             {

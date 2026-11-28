@@ -86,6 +86,7 @@ namespace Argus.Simulation.Host.Tests
         [TestCase("time", "step.command.apply_at_simulation_time_s: required field is not set")]
         [TestCase("commands", "step.command.commands: required field is not set")]
         [TestCase("value", "step.command.commands.commands[0].values[\"torque_body_n_m\"]: no value is set")]
+        [TestCase("key", "step.command.commands.commands[0].values[\"\"]: the key must not be blank")]
         public async Task AnUndecodableCommandIsRefusedByFieldAndNotLogged(string broken, string expected)
         {
             await using Served served = await Served.StartAsync(StepDriver.Controller, heartbeatTimeoutSeconds: 0.0);
@@ -106,6 +107,11 @@ namespace Argus.Simulation.Host.Tests
                 case "commands":
                     command.Commands = null;
                     break;
+                case "key":
+                    PbSim.DeviceCommand blank = new PbSim.DeviceCommand { DeviceId = "torque.body" };
+                    blank.Values.Add("", new PbSim.DeviceValue { Number = 1.0 });
+                    command.Commands.Commands.Add(blank);
+                    break;
                 default:
                     PbSim.DeviceCommand device = new PbSim.DeviceCommand { DeviceId = "torque.body" };
                     device.Values.Add("torque_body_n_m", new PbSim.DeviceValue());
@@ -116,6 +122,7 @@ namespace Argus.Simulation.Host.Tests
             int logged = served.Commands.Count;
             Assert.That((await controller.ExpectRefusedAsync(request)).Refusal, Is.EqualTo(expected));
             Assert.That(served.Commands.Count, Is.EqualTo(logged));
+            Assert.That(await served.OnLoop(g => g.AuthorityHolder), Is.EqualTo(controller.Session.ControllerId), "the session goes on");
 
             // A late command decodes, so the gateway refuses it and logs it.
             PbGateway.ConnectRequest late = Step(zero);
@@ -392,6 +399,120 @@ namespace Argus.Simulation.Host.Tests
             Assert.ThrowsAsync<GatewayStoppedException>(() => dispatcher.Post(arrival, () => 0));
         }
 
+        // A call that fails in a way the hub doesn't expect, here a gateway subscriber that throws, is
+        // refused, and the session goes on instead of ending with status Unknown.
+        [Test]
+        public async Task ACallThatFailsUnexpectedlyIsRefusedAndTheSessionGoesOn()
+        {
+            await using Served served = await Served.StartAsync(StepDriver.Controller, heartbeatTimeoutSeconds: 0.0);
+            await using Controller controller = await Controller.ConnectAsync(served);
+            PbGateway.Observation zero = (await controller.NextAsync()).Observation;
+            await controller.ExpectAcceptedAsync(Claim());
+            await served.OnLoop(g =>
+            {
+                g.ObservationPublished += observation => throw new NotSupportedException("a subscriber failed");
+                return true;
+            });
+
+            await controller.SendAsync(Step(zero), 42);
+            PbGateway.ConnectResponse response;
+            do
+            {
+                response = await controller.NextAsync();
+            }
+            while (response.MessageCase != PbGateway.ConnectResponse.MessageOneofCase.Result);
+
+            Assert.That((response.Result.RequestId, response.Result.Accepted), Is.EqualTo((42UL, false)));
+            Assert.That(
+                (await controller.ExpectRefusedAsync(new PbGateway.ConnectRequest())).Refusal,
+                Is.EqualTo("call: required field is not set"),
+                "the session is still open");
+        }
+
+        // A lockstep loop stops running calls once the run reaches its duration, so a controller that
+        // steps as fast as it can never takes the run past it.
+        [Test]
+        public async Task ALockstepRunTakesNoStepPastItsDuration()
+        {
+            await using Served served = await Served.StartAsync(StepDriver.Controller, heartbeatTimeoutSeconds: 0.0, pumpOnItsOwn: false);
+            await using Controller controller = await Controller.ConnectAsync(served, host: served);
+            PbGateway.Observation zero = (await controller.NextAsync()).Observation;
+            await served.HostCallAsync(controller, Claim());
+
+            Task stepping = Task.Run(async () =>
+            {
+                PbGateway.Observation current = zero;
+                for (int index = 0; index < 20; index++)
+                {
+                    await controller.SendAsync(Step(current), (ulong)(100 + index));
+                    while (true)
+                    {
+                        PbGateway.ConnectResponse response = await controller.NextAsync();
+                        if (response.MessageCase == PbGateway.ConnectResponse.MessageOneofCase.RunEnded)
+                        {
+                            return;
+                        }
+
+                        if (response.MessageCase == PbGateway.ConnectResponse.MessageOneofCase.Observation)
+                        {
+                            current = response.Observation;
+                        }
+                        else if (response.MessageCase == PbGateway.ConnectResponse.MessageOneofCase.Result)
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+
+            Program.RunLockstep(served.Gateway, served.Hub, null, 3, () => null, CancellationToken.None);
+
+            Assert.That(served.Gateway.NextSequence, Is.EqualTo(3));
+            Assert.That(served.Gateway.IsRunning, Is.False, "the run finished at its duration");
+            await stepping.WaitAsync(Wait);
+        }
+
+        // A controller's Reset that fails leaves no run to claim or reset, so the lockstep loop ends
+        // at once with that cause instead of waiting out the claim timeout.
+        [Test]
+        public async Task AFailedControllerResetEndsALockstepRunWithItsCause()
+        {
+            RefusingEngine engine = new RefusingEngine();
+            await using Served served = await Served.StartAsync(
+                StepDriver.Controller, heartbeatTimeoutSeconds: 0.0, pumpOnItsOwn: false, engine: engine);
+            await using Controller controller = await Controller.ConnectAsync(served, host: served);
+            await controller.NextAsync();
+            await served.HostCallAsync(controller, Claim());
+            engine.FailInitialize = true;
+
+            PbGateway.CallResult reset = await served.HostCallUntilResultAsync(controller, Reset(1));
+            Assert.That(reset.Accepted, Is.False);
+            Assert.That(reset.Refusal, Is.EqualTo("The reset failed; the cause is in the host's log."), "the cause stays in the log (D7)");
+            Assert.That(served.Hub.ResetFailure, Is.Not.Null);
+
+            InvalidOperationException ended = Assert.Throws<InvalidOperationException>(() =>
+                Program.RunLockstep(served.Gateway, served.Hub, null, 100, () => null, CancellationToken.None));
+            Assert.That(ended.Message, Does.StartWith("A controller's reset failed: ").And.Contain("ConfigureRun refused the run"));
+        }
+
+        // Once halt() holds, Pump runs no more calls; the rest stay queued until the host stops.
+        [Test]
+        public void PumpRunsNoCallOnceHaltHolds()
+        {
+            GatewayDispatcher dispatcher = new GatewayDispatcher();
+            int ran = 0;
+            Task<int> first = dispatcher.Post(dispatcher.Now, () => ++ran);
+            Task<int> second = dispatcher.Post(dispatcher.Now, () => ++ran);
+
+            dispatcher.Pump(TimeSpan.FromMilliseconds(50), () => false, () => ran >= 1);
+
+            Assert.That(ran, Is.EqualTo(1));
+            Assert.That(first.IsCompletedSuccessfully, Is.True);
+            Assert.That(second.IsCompleted, Is.False);
+            dispatcher.Complete();
+            Assert.ThrowsAsync<GatewayStoppedException>(() => second);
+        }
+
         private static async Task<List<PbGateway.Observation>> StepAsync(Controller controller, PbGateway.Observation from, int steps)
         {
             List<PbGateway.Observation> observations = new List<PbGateway.Observation>();
@@ -458,7 +579,8 @@ namespace Argus.Simulation.Host.Tests
             public SimulationGateway Gateway { get; }
             public List<CommandRecord> Commands { get; } = new List<CommandRecord>();
 
-            public static async Task<Served> StartAsync(StepDriver driver, double heartbeatTimeoutSeconds, bool pumpOnItsOwn = true)
+            public static async Task<Served> StartAsync(
+                StepDriver driver, double heartbeatTimeoutSeconds, bool pumpOnItsOwn = true, ISimulationEngine engine = null)
             {
                 SimulationConfiguration configuration = Configuration(heartbeatTimeoutSeconds);
                 HostOptions options = Options("--step-driver", driver == StepDriver.Controller ? "controller" : "host");
@@ -472,7 +594,7 @@ namespace Argus.Simulation.Host.Tests
                     TestProfileId);
                 GatewayServer server = await GatewayServer.StartAsync(new IPEndPoint(IPAddress.Loopback, 0), hub);
                 SimulationGateway gateway = new SimulationGateway(
-                    new AnalyticSimulationEngine(500_000.0, 51.6, 0.0, 0.0), stepDriver: driver, clock: dispatcher.GatewayClock);
+                    engine ?? new AnalyticSimulationEngine(500_000.0, 51.6, 0.0, 0.0), stepDriver: driver, clock: dispatcher.GatewayClock);
                 Served served = new Served(server, gateway);
                 hub.Attach(gateway);
                 gateway.CommandLogged += served.Commands.Add;
@@ -526,6 +648,28 @@ namespace Argus.Simulation.Host.Tests
                 PbGateway.CallResult result = response.Result;
                 Assert.That(result.Accepted, Is.EqualTo(accepted), result.Refusal);
                 return result;
+            }
+
+            // As HostCallAsync, skipping the observations and run ends the call publishes before its
+            // result.
+            public async Task<PbGateway.CallResult> HostCallUntilResultAsync(Controller controller, PbGateway.ConnectRequest request)
+            {
+                await controller.SendAsync(request, 8);
+                while (true)
+                {
+                    Task<PbGateway.ConnectResponse> next = controller.NextAsync();
+                    while (!next.IsCompleted)
+                    {
+                        Hub.Dispatcher.Pump(TimeSpan.FromMilliseconds(20), () => next.IsCompleted);
+                    }
+
+                    PbGateway.ConnectResponse response = await next;
+                    if (response.MessageCase == PbGateway.ConnectResponse.MessageOneofCase.Result)
+                    {
+                        Assert.That(response.Result.RequestId, Is.EqualTo(8UL));
+                        return response.Result;
+                    }
+                }
             }
 
             private async Task<T> PumpedAsync<T>(Task<T> task)
@@ -649,6 +793,32 @@ namespace Argus.Simulation.Host.Tests
                 _call.Dispose();
                 _channel.Dispose();
             }
+        }
+
+        // The analytic engine until FailInitialize is set; then Initialize throws, as a ConfigureRun
+        // the Basilisk service refuses does.
+        private sealed class RefusingEngine : ISimulationEngine
+        {
+            private readonly AnalyticSimulationEngine _orbit = new AnalyticSimulationEngine(500_000.0, 51.6, 0.0, 0.0);
+
+            public bool FailInitialize { get; set; }
+            public string BackendName => _orbit.BackendName;
+            public bool IsInitialized => _orbit.IsInitialized;
+            public bool AppliesActuatorCommands => _orbit.AppliesActuatorCommands;
+
+            public void Initialize(SimulationConfiguration configuration)
+            {
+                if (FailInitialize)
+                {
+                    throw new InvalidOperationException("ConfigureRun refused the run.");
+                }
+
+                _orbit.Initialize(configuration);
+            }
+
+            public bool TryReset(out SimulationState state) => _orbit.TryReset(out state);
+
+            public bool TryStep(SimulationStepInput input, out SimulationState state) => _orbit.TryStep(input, out state);
         }
     }
 }

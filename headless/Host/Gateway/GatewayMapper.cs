@@ -189,6 +189,13 @@ namespace Argus.Simulation.Host
             DeviceValues.Builder values = new DeviceValues.Builder();
             foreach (KeyValuePair<string, PbSim.DeviceValue> entry in map)
             {
+                // A protobuf map key may be empty; a device value key may not (DeviceValues.Builder).
+                if (string.IsNullOrWhiteSpace(entry.Key))
+                {
+                    problem = $"{path}[\"{entry.Key}\"]: the key must not be blank";
+                    return null;
+                }
+
                 DeviceValue? value = TryDecode(entry.Value);
                 if (value == null)
                 {

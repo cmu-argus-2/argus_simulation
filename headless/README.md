@@ -143,8 +143,11 @@ and each is timed by when it arrived, so a long step never counts as a controlle
 - **`--step-driver controller`** (lockstep): the controller holding authority steps the run with
   `StepCommand`, and only it may reset the run with a new seed (`ResetRun`; the scenario stays this
   run file). The run counts `--duration-s` from its last Reset, and the host exits when the run
-  reaches it, fails or is stopped: a run that ended has no holder left to reset it. A run whose
-  holder lost authority waits 60 s of wall time for a new claim, then stops (exit 1).
+  reaches it, fails or is stopped: a run that ended has no holder left to reset it. The host stops
+  running controller calls the moment the run reaches its duration, so a fast controller never
+  steps past it; calls still waiting are refused. A controller's `ResetRun` that fails also ends
+  the host at once (exit 1), with the cause in its log. A run whose holder lost authority waits
+  60 s of wall time for a new claim, then stops (exit 1).
 
 `--record <dir>` writes the run as dataset v1 (`Assets/ArgusSimulation/Core/Recording/README.md`)
 into `<dir>/<run_id>_0`. The Core `RunRecorder` receives every state and every sensor frame,
