@@ -8,9 +8,9 @@ editor tools and tests. Class placement is decided by
 |---|---|---|
 | `Core/` | `Argus.Simulation.Core` (`noEngineReferences`) | nothing: no Unity, Cesium, gRPC or Protobuf |
 | `Unity/` | `Argus.Simulation.Unity` | Core, Cesium, Unity.Mathematics, Input System, the stream plugin |
-| `Editor/` | `Argus.Simulation.Editor` (Editor only) | Core, Unity, Cesium |
+| `Editor/` | `Argus.Simulation.Editor` (Editor only) | Core, `Argus.Simulation.Unity`, Cesium |
 | `Tests/EditMode/` | `Argus.Simulation.Tests.EditMode` | Core only |
-| `Tests/PlayMode/` | `Argus.Simulation.Tests.PlayMode` | Core, Unity, Cesium, test runner |
+| `Tests/PlayMode/` | `Argus.Simulation.Tests.PlayMode` | Core, `Argus.Simulation.Unity`, Cesium, test runner |
 
 ## Build and test
 
