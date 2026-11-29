@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using Argus.Simulation.Core;
 
 namespace Argus.Simulation.Host
 {
@@ -17,6 +18,14 @@ namespace Argus.Simulation.Host
         public const string StreamRateVariable = "ARGUS_STREAM_RATE_HZ";
         public const double DefaultStreamRateHz = 10.0;
 
+        // The controller gateway (CON-3, HOST-6).
+        public const string GatewayEndpointVariable = "ARGUS_GATEWAY_ENDPOINT";
+        public const string DefaultGatewayEndpoint = "127.0.0.1:50053";
+
+        // How long an owner-stepped step waits for the authority holder's command (HOST-6).
+        public const double DefaultCommandWindowMilliseconds = 50.0;
+        public const double MaximumCommandWindowMilliseconds = 10_000.0;
+
         // The stream's send timer (PeriodicTimer) takes whole milliseconds, from 1 ms to
         // uint.MaxValue - 1 ms, so the rate is at most 1000 Hz and at least one send per 49.7 days.
         public const double MaximumStreamRateHz = 1000.0;
@@ -29,7 +38,8 @@ namespace Argus.Simulation.Host
         public const string Usage =
             "Usage: Argus.Simulation.Host [--duration-s <seconds>] [--real-time-factor <factor>] " +
             "[--basilisk-endpoint <host:port>] [--run-config <path>] [--record <dir>] " +
-            "[--stream-endpoint <host:port>] [--stream-rate-hz <hz>] [--start-basilisk [--basilisk-dir <dir>]] " +
+            "[--stream-endpoint <host:port>] [--stream-rate-hz <hz>] [--gateway-endpoint <host:port>] " +
+            "[--step-driver host|controller] [--command-window-ms <ms>] [--start-basilisk [--basilisk-dir <dir>]] " +
             "[--stop-on-stdin-eof] [--validate]\n" +
             "       Argus.Simulation.Host --replay <run dir> [--replay-speed <factor>] " +
             "[--stream-endpoint <host:port>] [--stream-rate-hz <hz>] [--stop-on-stdin-eof]\n" +
@@ -44,6 +54,11 @@ namespace Argus.Simulation.Host
             "  --record             Write dataset v1 under this directory, one <run_id>_<segment> folder per run (default: no recording).\n" +
             "  --stream-endpoint    Loopback address the state stream to Unity listens on (default $" + StreamEndpointVariable + ", then " + DefaultStreamEndpoint + ").\n" +
             "  --stream-rate-hz     Most state-stream sends per second of wall-clock time, per client (default $" + StreamRateVariable + ", then 10).\n" +
+            "  --gateway-endpoint   Loopback address the controller gateway listens on (default $" + GatewayEndpointVariable + ", then " + DefaultGatewayEndpoint + ").\n" +
+            "  --step-driver        host (default): the host steps, and the authority holder submits each step's command;\n" +
+            "                       controller: lockstep, the authority holder steps the run.\n" +
+            "  --command-window-ms  When the host steps and a controller holds authority, how long each step waits for its\n" +
+            "                       command, in wall-clock ms (default 50; a paced run waits at most half a step).\n" +
             "  --replay             Replay one recorded run directory (<run_id>_<segment>, as --record writes it) over the state stream,\n" +
             "                       with no Basilisk service, gateway or controller; takes none of the live-run options above.\n" +
             "  --replay-speed       Replay pace as a multiple of recorded simulation time, above 0 (default 1).\n" +
@@ -58,7 +73,8 @@ namespace Argus.Simulation.Host
 
         // The options that configure a live run, which a replay rejects.
         private static readonly string[] LiveRunOptions =
-            { "--duration-s", "--real-time-factor", "--basilisk-endpoint", "--run-config", "--record", "--start-basilisk", "--basilisk-dir", "--validate" };
+            { "--duration-s", "--real-time-factor", "--basilisk-endpoint", "--run-config", "--record", "--start-basilisk", "--basilisk-dir", "--validate",
+              "--gateway-endpoint", "--step-driver", "--command-window-ms" };
 
         private HostOptions(
             double durationSeconds,
@@ -69,6 +85,9 @@ namespace Argus.Simulation.Host
             IPEndPoint streamEndpoint,
             double streamRateHz,
             TimeSpan streamPeriod,
+            IPEndPoint gatewayEndpoint,
+            StepDriver stepDriver,
+            TimeSpan commandWindow,
             string replayDirectory,
             double replaySpeed,
             bool startBasilisk,
@@ -84,6 +103,9 @@ namespace Argus.Simulation.Host
             StreamEndpoint = streamEndpoint;
             StreamRateHz = streamRateHz;
             StreamPeriod = streamPeriod;
+            GatewayEndpoint = gatewayEndpoint;
+            StepDriver = stepDriver;
+            CommandWindow = commandWindow;
             ReplayDirectory = replayDirectory;
             ReplaySpeed = replaySpeed;
             StartBasilisk = startBasilisk;
@@ -109,6 +131,15 @@ namespace Argus.Simulation.Host
         // The least time between two sends to one client: 1 / StreamRateHz rounded up to whole
         // milliseconds, so a client never receives faster than StreamRateHz.
         public TimeSpan StreamPeriod { get; }
+
+        // A loopback address, as the stream's (Argus.Contracts/README.md Endpoints).
+        public IPEndPoint GatewayEndpoint { get; }
+
+        // Who steps the run: the host, or the controller holding authority (lockstep).
+        public StepDriver StepDriver { get; }
+
+        // How long an owner-stepped step waits for the holder's command, before a paced run's cap.
+        public TimeSpan CommandWindow { get; }
 
         // Null for a live run; otherwise the recorded run directory the host replays (HOST-7).
         public string ReplayDirectory { get; }
@@ -140,6 +171,9 @@ namespace Argus.Simulation.Host
             string recordDirectory = null;
             string streamEndpoint = null;
             string streamRate = null;
+            string gatewayEndpoint = null;
+            StepDriver stepDriver = StepDriver.Host;
+            double commandWindowMilliseconds = DefaultCommandWindowMilliseconds;
             string replayDirectory = null;
             double replaySpeed = 1.0;
             string basiliskDirectory = null;
@@ -205,6 +239,35 @@ namespace Argus.Simulation.Host
                         break;
                     case "--stream-rate-hz":
                         streamRate = value;
+                        break;
+                    case "--gateway-endpoint":
+                        gatewayEndpoint = value;
+                        break;
+                    case "--step-driver":
+                        if (value == "host")
+                        {
+                            stepDriver = StepDriver.Host;
+                        }
+                        else if (value == "controller")
+                        {
+                            stepDriver = StepDriver.Controller;
+                        }
+                        else
+                        {
+                            error = "--step-driver must be host or controller.";
+                            return false;
+                        }
+
+                        break;
+                    case "--command-window-ms":
+                        if (!TryParseDouble(value, out commandWindowMilliseconds) ||
+                            commandWindowMilliseconds < 0.0 ||
+                            commandWindowMilliseconds > MaximumCommandWindowMilliseconds)
+                        {
+                            error = $"--command-window-ms must be a number of milliseconds from 0 to {MaximumCommandWindowMilliseconds:R}.";
+                            return false;
+                        }
+
                         break;
                     case "--replay":
                         if (string.IsNullOrWhiteSpace(value))
@@ -284,6 +347,13 @@ namespace Argus.Simulation.Host
                 return false;
             }
 
+            gatewayEndpoint = FirstSet(gatewayEndpoint, GatewayEndpointVariable, DefaultGatewayEndpoint);
+            if (!TryParseEndpoint(gatewayEndpoint, out Uri gatewayAddress) || !TryLoopback(gatewayAddress, out IPEndPoint gateway))
+            {
+                error = $"The gateway endpoint must be a loopback host:port with port 1-65535, got '{gatewayEndpoint}'.";
+                return false;
+            }
+
             options = new HostOptions(
                 durationSeconds,
                 realTimeFactor,
@@ -293,6 +363,9 @@ namespace Argus.Simulation.Host
                 stream,
                 streamRateHz,
                 streamPeriod,
+                gateway,
+                stepDriver,
+                TimeSpan.FromMilliseconds(commandWindowMilliseconds),
                 replayDirectory,
                 replaySpeed,
                 given.Contains("--start-basilisk"),
