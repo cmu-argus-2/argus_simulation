@@ -40,15 +40,16 @@ cd Argus.Basilisk && .venv/bin/python scripts/generate_protos.py && .venv/bin/py
   `_m_per_s`, `_rad_per_s`, `_ns`, `_tesla`, and frame tokens `_body`, `_sensor`, `_j2000`,
   `_itrf93`, `_earth_fixed`. The README lists the full sets.
 - **buf STANDARD style:** `<Rpc>Request` / `<Rpc>Response`, services end in `Service`, and every
-  enum's zero value is `<ENUM>_UNSPECIFIED` and rejected.
+  enum's zero value is `<ENUM>_UNSPECIFIED`, rejected unless the field was added to a frozen
+  message (see Presence).
 - **Presence:** an unset message field or oneof is INVALID_ARGUMENT, never defaulted. A field added
   to a frozen message is the exception: older clients cannot send it, so its default must be the
   safe behaviour. If zero is a plausible wrong value for a scalar, declare it `optional`.
 - **D8:** Unity never sees `argus.basilisk.v1`. The Unity plugin project generates only the sim
   and stream messages and the stream client.
-- **C# aliases:** mapping code uses `using PbSim = Argus.Contracts.Sim.V1;` and
-  `using PbBasilisk = Argus.Contracts.Basilisk.V1;`; never import those namespaces unqualified,
-  because their type names collide with Core.
+- **C# aliases:** mapping code aliases each package as `Pb<Package>`: `PbSim`, `PbBasilisk`,
+  `PbStream`, `PbGateway` (e.g. `using PbSim = Argus.Contracts.Sim.V1;`). Never import those
+  namespaces unqualified, because their type names collide with Core.
 - Never commit generated code (`Argus.Basilisk/generated/`, `obj/`,
   `Assets/ArgusSimulation/Plugins/`).
 - Update the README's message descriptions and the endpoint table when a link changes.
